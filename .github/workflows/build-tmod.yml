@@ -1,0 +1,97 @@
+name: Build Torch in Offhand
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - "TouchInOffhand.zip"
+      - ".github/workflows/build-tmod.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build .tmod
+    runs-on: windows-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Download latest stable tModLoader
+        shell: pwsh
+        run: |
+          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/tModLoader/tModLoader/releases/latest"
+          $asset = $release.assets | Where-Object { $_.name -eq "tModLoader.zip" } | Select-Object -First 1
+          if (-not $asset) {
+            throw "The latest tModLoader release does not contain tModLoader.zip."
+          }
+
+          $archive = Join-Path $env:RUNNER_TEMP "tModLoader.zip"
+          $tmlDir = Join-Path $env:RUNNER_TEMP "tModLoader"
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $archive
+          Expand-Archive -LiteralPath $archive -DestinationPath $tmlDir -Force
+
+          $tmlDll = Get-ChildItem -LiteralPath $tmlDir -Filter "tModLoader.dll" -Recurse | Select-Object -First 1
+          if (-not $tmlDll) {
+            throw "tModLoader.dll was not found in the downloaded release archive."
+          }
+
+          "TMODLOADER_DLL=$($tmlDll.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "TMODLOADER_DIR=$($tmlDll.DirectoryName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Extract mod source
+        shell: pwsh
+        run: |
+          $sourceRoot = Join-Path $env:RUNNER_TEMP "mod-source"
+          Expand-Archive -LiteralPath "$env:GITHUB_WORKSPACE\TouchInOffhand.zip" -DestinationPath $sourceRoot -Force
+
+          $modSource = Join-Path $sourceRoot "TouchInOffhand"
+          if (-not (Test-Path (Join-Path $modSource "build.txt"))) {
+            throw "The ZIP did not contain the expected TouchInOffhand/build.txt file."
+          }
+
+          "MOD_SOURCE=$modSource" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Build .tmod
+        shell: pwsh
+        run: |
+          $saveDir = Join-Path $env:RUNNER_TEMP "tml-save"
+          New-Item -ItemType Directory -Force -Path $saveDir | Out-Null
+
+          Push-Location $env:TMODLOADER_DIR
+          try {
+            & dotnet "$env:TMODLOADER_DLL" -build "$env:MOD_SOURCE" -tmlsavedirectory "$saveDir"
+            if ($LASTEXITCODE -ne 0) {
+              throw "tModLoader build failed with exit code $LASTEXITCODE."
+            }
+          }
+          finally {
+            Pop-Location
+          }
+
+          $modsDir = Join-Path $saveDir "Mods"
+          $builtMods = @(Get-ChildItem -LiteralPath $modsDir -Filter "*.tmod" -File -ErrorAction SilentlyContinue)
+          if ($builtMods.Count -eq 0) {
+            throw "Build command finished but no .tmod file was produced in $modsDir."
+          }
+
+          New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE\artifact" | Out-Null
+          $builtMods | Copy-Item -Destination "$env:GITHUB_WORKSPACE\artifact"
+
+      - name: Upload .tmod artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Torch-in-offhand-tmod
+          path: artifact/*.tmod
+          if-no-files-found: error
+          retention-days: 14
